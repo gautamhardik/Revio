@@ -1,0 +1,61 @@
+{
+  "dataset": "fancyzhx/yelp_polarity, official test split",
+  "n_test": 3000,
+  "sample_sha256": "2ca8f5732ce49b19c82b41a83f36bba6b58a684ddfd03ca982ac7f179aab2076",
+  "models": {
+    "champion": {
+      "model": "yelp_word_char_lr",
+      "threshold": 0.48,
+      "n_features": 65000,
+      "accuracy": 0.9247,
+      "macro_f1": 0.9247,
+      "negative_recall": 0.9233,
+      "negative_precision": 0.9258,
+      "positive_recall": 0.926,
+      "positive_precision": 0.9235,
+      "confusion": {
+        "tn": 1385,
+        "fp": 115,
+        "fn": 111,
+        "tp": 1389
+      },
+      "expected_calibration_error": 0.0648,
+      "triage_share": {
+        "auto": 0.4557,
+        "negative": 0.467,
+        "corridor": 0.0763,
+        "domain": 0.001
+      },
+      "negatives_auto_approved": 0.0387,
+      "negatives_above_0.85": 0.0053,
+      "share_above_0.85": 0.323
+    },
+    "candidate": {
+      "model": "yelp_word_char_lr_optimized",
+      "threshold": 0.55,
+      "n_features": 65000,
+      "accuracy": 0.927,
+      "macro_f1": 0.927,
+      "negative_recall": 0.9487,
+      "negative_precision": 0.9093,
+      "positive_recall": 0.9053,
+      "positive_precision": 0.9463,
+      "confusion": {
+        "tn": 1423,
+        "fp": 77,
+        "fn": 142,
+        "tp": 1358
+      },
+      "expected_calibration_error": 0.0328,
+      "triage_share": {
+        "auto": 0.4657,
+        "negative": 0.4803,
+        "corridor": 0.053,
+        "domain": 0.001
+      },
+      "negatives_auto_approved": 0.0427,
+      "negatives_above_0.85": 0.01,
+      "share_above_0.85": 0.374
+    }
+  }
+}

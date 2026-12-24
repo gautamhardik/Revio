@@ -1,6 +1,5 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
 [tool.pyright]
-extraPaths = [".", "ml_service"]
-
-[tool.pyrefly]
-search_paths = [".", "ml_service"]
-
+extraPaths = ["api"]
