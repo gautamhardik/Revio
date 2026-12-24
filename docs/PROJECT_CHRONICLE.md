@@ -1,6 +1,6 @@
 # Project Chronicle — Revio
 
-> **Last updated:** 2026-12-24 · **Status:** IN-PROGRESS · **Headline result:** new 3D app and launch film finished locally; Vercel relinked; production stays down until the changes are pushed
+> **Last updated:** 2026-12-24 · **Status:** LIVE · **Headline result:** the 3D app is in production at https://revio-taupe.vercel.app
 > **Full history:** the log of the earlier project (2026-10-29 to 2026-11-01) is `PROJECT_CHRONICLE.md` in commit `76a1c1b`
 
 **How to read this file.** Sections 0–2 say where things stand now. Sections 3–7 describe the system and its results. Sections 8–11 are lessons and known issues. Section 13 is the session log. Sections 0–12 are edited in place.
@@ -9,10 +9,10 @@
 
 ## 0. Briefing (read this first)
 - **Task:** score customer reviews, explain each score, and decide whether a person must read the review. Built for the Cynbit technical assessment.
-- **Where we are:** on 2026-12-24 a full audit repaired the API, the unused older demo and the competition PDFs were removed, and the site was rebuilt as a 3D app. Changes are in the working tree, not committed or deployed.
+- **Where we are:** the repaired API and the new 3D app went live on 2026-12-24 (pull request 1, commit `aa02f5a`). The unused older demo, the competition PDFs and other leftovers were removed.
 - **What the system is:** a scikit-learn logistic regression trained by this project on Yelp reviews, behind a FastAPI serverless function, with a three.js app that shows the model's sum as a balance.
-- **Main fact:** `revio-taupe.vercel.app` returns 404. The Vercel project `revio` was linked to `gautamhardik/opine`, whose merge on 2026-12-11 replaced the deployment. It was relinked to `gautamhardik/Revio` (`main`) on 2026-12-24; the next push to `main` deploys.
-- **Next decision (owner):** commit and push, which deploys the site.
+- **Main fact:** Vercel project `revio` deploys `main` of `gautamhardik/Revio`; every push to `main` goes live. It was linked to `gautamhardik/opine` by mistake from 2026-12-11 to 2026-12-24, which took the site down.
+- **Next decision (owner):** where to publish the launch film; whether to add a rate limit to the API.
 - **Rules you must not break:** §8, above all R1 (no invented numbers), R2 (no guessed scores) and R3 (scikit-learn version).
 
 ## 1. Project Overview
@@ -24,10 +24,9 @@
 | Constraints | Vercel serverless function, no database, no GPU |
 
 ## 2. Current State & Next Steps
-1. **[P1]** Watch real visitors use the 3D app and adjust it — *done when:* tested on a real phone (only emulated so far).
-2. **[P2]** Decide where to publish the launch film (`demo/revio-launch.mp4`, kept out of Git: 189 MB).
-3. **[P0]** Commit and push — *done when:* the GitHub Actions workflow passes, and `/` and `/api/v1/health` return 200 in production.
-4. **[P2]** Add a rate limit to the public API (Vercel firewall).
+1. **[P1]** Try the app on a real phone (only emulated so far) and adjust it.
+2. **[P2]** Add a rate limit to the public API (Vercel firewall).
+3. **[P2]** Decide where to publish the launch film (`demo/revio-launch.mp4`, kept out of Git: 189 MB).
 
 ## 3. Methodology — How the System Works Now
 | Stage | What it does | Origin | File |
@@ -56,7 +55,7 @@
 | Demo data | `frontend/src/demo-reviews.js` | Generated from the candidate |
 | Built site | `frontend/app.js`, `app.css` | Built by `npm run build`, committed; CI compares them with the source |
 | Launch film | `demo/revio-launch.mp4`, captions `.srt`, sources in `demo/source/` | 3:33, 1080p60; ignored by Git and Vercel |
-| Production site | `revio-taupe.vercel.app` | Down (404) |
+| Production site | `revio-taupe.vercel.app` | Live since 2026-12-24 |
 
 ## 6. Results Ledger
 Same 3,000-review test sample for every row. Source: `evaluation/results.json`.
@@ -105,6 +104,12 @@ Same 3,000-review test sample for every row. Source: `evaluation/results.json`.
 See "Run it locally" in [`README.md`](../README.md). Python 3.12 or 3.13; Node.js 20 or later.
 
 ## 13. Session Log (newest first; keep ~10, older → archive)
+### S-2026-12-24e — Launch
+- **Intent:** go live, new README, remove leftovers (owner's request).
+- **Changes:** `~` `README.md` (rewritten with moving pictures from the app); `+` `docs/images/`; `-` `api/artifacts/optimization_study_results.json`, `docs/chronicle_archive/` (both in the history at `76a1c1b`). `~` Sort: the third tray was cut off on phones with many reviews; fixed. The film was made before this fix and shows it for a few seconds in the phone scene.
+- **Results:** GitHub workflow passed on the branch and on `main`. The Vercel preview was tested before merging. On the live site: ready in 1.6 s, one review and a 15-review sample scored, 300 reviews imported in 4.4 s, all places opened, phone size checked, `/revio.html` still works (browser script, 2026-12-24).
+- **Not checked:** a real phone.
+
 ### S-2026-12-24d — Launch film
 - **Intent:** a narrated film that shows every feature (owner's request).
 - **Method:** the real app on a stepped clock, filmed frame by frame; narration by the local open model Chatterbox Turbo (its default voice); music and effects generated in Python from the events the app logs. The hotel reviews in it are made up; the test figures are from `evaluation/results.json`.
