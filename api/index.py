@@ -1,434 +1,455 @@
 """
-Revio — Vercel Serverless Intelligence Engine (FastAPI Entry Point)
-Consolidated production deployment entry point for Vercel Serverless Functions.
-Provides high-performance, stateless inference for Revio customer feedback intelligence.
-"""
-import os
-import sys
-import re
-import time
-import json
-from pathlib import Path
-from typing import Optional, List, Dict, Any, Tuple
+Revio API: sentiment scoring and triage for customer reviews.
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+Deployed as a single Vercel serverless function.
+"""
+import hashlib
+import io
+import json
+import logging
+import os
+import re
+import threading
+import time
+import unicodedata
+from pathlib import Path
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+
 import joblib
 import numpy as np
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+logger = logging.getLogger("revio")
+
+SERVICE_VERSION = "1.1.0"
 
 # ---------------------------------------------------------------------------
-# 1. Directory and Model Artifact Resolution
+# 1. Configuration
 # ---------------------------------------------------------------------------
-API_DIR = Path(__file__).resolve().parent
-LOCAL_ARTIFACTS_DIR = API_DIR / "artifacts"
-REPO_ROOT = API_DIR.parent
-EXPERIMENT_ARTIFACTS_DIR = REPO_ROOT / "revio_business_review_experiment" / "artifacts"
+ARTIFACTS_DIR = Path(__file__).resolve().parent / "artifacts"
 
-def resolve_artifact_path(filename: str) -> Path:
-    """Locate artifact either in api/artifacts or fallback to repo experiment dir."""
-    local_p = LOCAL_ARTIFACTS_DIR / filename
-    if local_p.is_file():
-        return local_p
-    exp_p = EXPERIMENT_ARTIFACTS_DIR / filename
-    if exp_p.is_file():
-        return exp_p
-    return local_p  # Return intended path for diagnostic error reporting
+MODEL_FILES = {
+    "champion": "yelp_word_char_lr",
+    "candidate": "yelp_word_char_lr_candidate",
+}
+DEFAULT_MODEL = "candidate"
 
-CANDIDATE_MODEL_PATH = resolve_artifact_path("yelp_word_char_lr_candidate.joblib")
-CANDIDATE_META_PATH = resolve_artifact_path("yelp_word_char_lr_candidate.metadata.json")
-CHAMPION_MODEL_PATH = resolve_artifact_path("yelp_word_char_lr.joblib")
-CHAMPION_META_PATH = resolve_artifact_path("yelp_word_char_lr.metadata.json")
+MAX_REVIEW_CHARS = 100_000
+MAX_BATCH_REVIEWS = 100
+MAX_BATCH_CHARS = 1_000_000
+MAX_CUES = 8
 
-# In-memory singletons to reuse models and feature names across warm serverless invocations
-_cached_models: Dict[str, Any] = {}
-_cached_metas: Dict[str, Any] = {}
-_cached_features: Dict[str, Any] = {}
+# Triage corridor. Both ends belong to the corridor.
+CORRIDOR_LOW = 0.40
+CORRIDOR_HIGH = 0.60
+
+# The site calls the API from its own origin, so cross-origin access is only needed for
+# local development. Set REVIO_ALLOWED_ORIGINS (comma separated) to allow other sites.
+DEFAULT_ALLOWED_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000"
+
+
+def allowed_origins() -> List[str]:
+    raw = os.getenv("REVIO_ALLOWED_ORIGINS", DEFAULT_ALLOWED_ORIGINS)
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
 
 # ---------------------------------------------------------------------------
-# 2. Domain Shift Safeguards & Validation Constants
+# 2. Domain safeguard
 # ---------------------------------------------------------------------------
 VALIDATED_DOMAINS = {
-    "restaurant", "restaurants", "dining", "food", "cafe", "cafes", "bistro", "bar", "bakery",
-    "hotel", "hotels", "hospitality", "stay", "lodging", "motel", "resort",
-    "travel", "facilities", "local_service", "local_business", "general_local", "general"
+    "restaurant", "dining", "food", "beverage", "drink", "cafe", "coffee", "bistro", "bar", "pub", "bakery",
+    "hotel", "hospitality", "stay", "lodging", "motel", "resort", "hostel", "inn", "spa",
+    "travel", "tourism", "facilities", "facility", "local", "general",
 }
+# Words that may accompany a validated domain without changing what it means.
+DOMAIN_FILLER_WORDS = {"and", "the", "service", "business", "review", "customer", "experience"}
 
-UNVALIDATED_DOMAIN_PATTERNS = [
-    "billing dispute", "unauthorized charge", "unauthorized fee", "hidden charge",
-    "chargeback", "overdraft fee", "recurring charge", "auto-renewal", "cancellation fee",
-    "fraud alert", "wire transfer", "dispute transaction", "billing department",
-    "phone tree", "ivr loop", "support ticket", "ticket number", "unresolved ticket",
-    "representative hung up", "customer support agent", "tier 2 support", "customer care rep",
-    "automated phone system", "cancel subscription", "hold time was 4", "on hold for 2 hours",
-    "router firmware", "broadband outage", "account locked", "password reset", "api key",
-    "software bug", "server error", "api downtime", "firmware update", "sdk crash",
-    "database timeout", "sim card", "data cap", "roaming charges", "lost in transit", "rma number"
+# Phrases that show a review is about something the model was not evaluated on.
+# Matched on word boundaries with an optional plural "s".
+UNVALIDATED_DOMAIN_PHRASES = [
+    # Billing and finance disputes
+    r"billing dispute", r"unauthori[sz]ed (?:charge|fee)", r"hidden (?:charge|fee)", r"chargeback",
+    r"overdraft fee", r"recurring charge", r"auto[- ]renewal", r"cancellation fee", r"fraud alert",
+    r"wire transfer", r"disputed? transaction", r"billing department",
+    # Call centres and ticketing
+    r"phone tree", r"ivr loop", r"support ticket", r"ticket number", r"unresolved ticket",
+    r"representative hung up", r"support hung up", r"customer support agent", r"tier 2 support",
+    r"customer care rep(?:resentative)?", r"automated phone system", r"cancel(?:led|ed)? (?:my )?subscription",
+    r"on hold for (?:over |more than |about |nearly )?(?:an|\d+|two|three|four|several) (?:hour|minute)",
+    r"hold time was",
+    # Telecom, IT and software
+    r"router firmware", r"broadband", r"modem", r"mobile network", r"telecom", r"account locked",
+    r"password reset", r"api key", r"software bug", r"server error", r"api downtime", r"firmware update",
+    r"sdk crash", r"database timeout", r"sim card", r"data cap", r"roaming charge",
+    # Parcel delivery
+    r"lost in transit", r"rma number",
+    # Cryptocurrency
+    r"crypto", r"cryptocurrency", r"cryptocurrencies", r"blockchain", r"bitcoin", r"token transfer", r"gas fee",
+    # Vehicle repair
+    r"brake pad", r"oil change", r"engine repair", r"tire rotation", r"auto repair",
+    r"transmission (?:fluid|repair|rebuild|shop)",
 ]
+_UNVALIDATED_RE = re.compile(r"\b(?:" + "|".join(UNVALIDATED_DOMAIN_PHRASES) + r")s?\b")
+
+
+def _is_validated_label(label: str) -> bool:
+    """True only if every meaningful word in a client-supplied label is a validated domain."""
+    # Fold accents, so that "Café" is read as "cafe".
+    plain = unicodedata.normalize("NFKD", label).encode("ascii", "ignore").decode()
+    words = re.findall(r"[a-z]+", plain.lower())
+    meaningful = [w for w in words if w not in DOMAIN_FILLER_WORDS and w.rstrip("s") not in DOMAIN_FILLER_WORDS]
+    return bool(meaningful) and all(
+        w in VALIDATED_DOMAINS or (w.endswith("s") and w[:-1] in VALIDATED_DOMAINS) for w in meaningful
+    )
+
 
 def detect_domain_safeguard(text: str, explicit_domain: Optional[str] = None) -> Tuple[str, bool]:
     """
-    Evaluates whether the input review is within Revio's validated operational domain.
-    Text evidence strictly dominates client-supplied metadata.
+    Returns (domain label, validated?). Evidence in the text always wins over the label the
+    client sent, and an unknown label counts as not validated.
+
+    Known limit: this is a phrase list. Out-of-domain text that uses none of the phrases passes.
     """
-    clean = text.lower() if text else ""
-    for pattern in UNVALIDATED_DOMAIN_PATTERNS:
-        if re.search(pattern, clean):
-            conflict_note = (
-                f" (Conflicting with client '{explicit_domain}')"
-                if explicit_domain and explicit_domain.lower() in VALIDATED_DOMAINS
-                else ""
-            )
-            return f"Customer Support & Billing{conflict_note}", False
-
-    if explicit_domain:
-        norm_dom = explicit_domain.lower().strip()
-        if norm_dom in VALIDATED_DOMAINS:
-            return explicit_domain, True
-        return f"Unvalidated Domain: '{explicit_domain}'", False
-
+    label = (explicit_domain or "").strip()
+    if _UNVALIDATED_RE.search((text or "").lower()):
+        note = f" (Conflicting with client '{label}')" if label and _is_validated_label(label) else ""
+        return f"Outside validated domains{note}", False
+    if label:
+        if _is_validated_label(label):
+            return label, True
+        return f"Unvalidated Domain: '{label}'", False
     return "Restaurants & Local Services", True
 
-# ---------------------------------------------------------------------------
-# 3. Model Loading & Lifecycle Management
-# ---------------------------------------------------------------------------
-def ensure_model_binary(path: Path) -> Path:
-    """
-    Ensures the model path points to a valid deserializable binary.
-    If the file is an unresolved Git LFS pointer (< 2KB starting with 'version'),
-    hydrates the real model binary from GitHub's media CDN into /tmp.
-    """
-    if not path.is_file():
-        return path
 
+# ---------------------------------------------------------------------------
+# 3. Model loading
+# ---------------------------------------------------------------------------
+class ModelUnavailable(RuntimeError):
+    """The requested model cannot be served. Never triggers a fallback to another model."""
+
+
+class LoadedModel(NamedTuple):
+    features: Any
+    classifier: Any
+    feature_names: Any
+    threshold: float
+    name: str
+
+
+_models: Dict[str, LoadedModel] = {}
+_load_lock = threading.Lock()
+
+
+def _read_model(version: str) -> LoadedModel:
+    stem = MODEL_FILES[version]
+    model_path = ARTIFACTS_DIR / f"{stem}.joblib"
+    meta_path = ARTIFACTS_DIR / f"{stem}.metadata.json"
     try:
-        # LFS pointers are tiny text files (~130 bytes)
-        if path.stat().st_size < 2048:
-            with open(path, "rb") as f:
-                header = f.read(30)
-            if header.startswith(b"version https://git-lfs"):
-                tmp_dir = Path("/tmp/revio_artifacts")
-                tmp_dir.mkdir(parents=True, exist_ok=True)
-                cached_target = tmp_dir / path.name
-                
-                if not cached_target.exists() or cached_target.stat().st_size < 500000:
-                    import urllib.request
-                    urls = [
-                        f"https://media.githubusercontent.com/media/gautamhardik/Revio/main/api/artifacts/{path.name}",
-                        f"https://raw.githubusercontent.com/gautamhardik/Revio/main/api/artifacts/{path.name}",
-                        f"https://media.githubusercontent.com/media/gautamhardik/Sentiment-Analysis/main/api/artifacts/{path.name}"
-                    ]
-                    for url in urls:
-                        try:
-                            req = urllib.request.Request(url, headers={"User-Agent": "RevioServerless/1.0"})
-                            with urllib.request.urlopen(req, timeout=15) as resp:
-                                data = resp.read()
-                            if len(data) > 500000:
-                                with open(cached_target, "wb") as out:
-                                    out.write(data)
-                                break
-                        except Exception as dl_err:
-                            logger.warning(f"Failed artifact download from {url}: {dl_err}")
-                            continue
-                
-                if cached_target.exists() and cached_target.stat().st_size > 500000:
-                    return cached_target
-    except Exception as e:
-        logger.warning(f"Failed LFS pointer hydration check: {e}")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        payload = model_path.read_bytes()
+        # Unpickling runs whatever the file contains, so check it is the expected file first.
+        # This also catches truncated files and unresolved Git LFS pointers.
+        digest = hashlib.sha256(payload).hexdigest()
+        if digest != meta["sha256"]:
+            raise ModelUnavailable(f"{model_path.name} does not match the SHA-256 in its metadata")
+        pipeline = joblib.load(io.BytesIO(payload))
+        features = pipeline.named_steps["features"]
+        return LoadedModel(
+            features=features,
+            classifier=pipeline.named_steps["classifier"],
+            feature_names=features.get_feature_names_out(),
+            threshold=float(meta["decision_threshold"]),
+            name=meta["model_name"],
+        )
+    except ModelUnavailable:
+        raise
+    except Exception as exc:
+        raise ModelUnavailable(f"{model_path.name} could not be loaded: {exc!r}") from exc
 
-    return path
 
-def get_revio_model(version: Optional[str] = None):
-    """
-    Retrieves or initializes the model singleton.
-    Defaults to environment variable REVIO_ACTIVE_MODEL (default 'candidate' in production).
-    Strictly forbids silent fallback: if candidate is requested and missing, raises 503.
-    """
-    ver_str = version if isinstance(version, str) else None
-    active_target = (ver_str or os.getenv("REVIO_ACTIVE_MODEL", "candidate")).lower().strip()
+def load_model(version: str) -> LoadedModel:
+    """Returns the cached model, loading it on first use."""
+    if version not in _models:
+        with _load_lock:
+            if version not in _models:
+                _models[version] = _read_model(version)
+    return _models[version]
 
-    if active_target not in ("champion", "candidate"):
+
+def active_model_version() -> str:
+    version = os.getenv("REVIO_ACTIVE_MODEL", DEFAULT_MODEL).lower().strip()
+    if version not in MODEL_FILES:
+        raise ModelUnavailable(f"REVIO_ACTIVE_MODEL is '{version}'; expected one of {sorted(MODEL_FILES)}")
+    return version
+
+
+def get_revio_model(version: Optional[str] = None) -> LoadedModel:
+    """Resolves and loads a model for a request, translating failures to HTTP errors."""
+    requested = version.lower().strip() if version else None
+    if requested is not None and requested not in MODEL_FILES:
         raise HTTPException(
             status_code=400,
-            detail=f"Invalid model version '{version}'. Allowed versions are 'champion' or 'candidate'."
+            detail="Invalid model version. Allowed versions are 'champion' or 'candidate'.",
         )
+    try:
+        return load_model(requested or active_model_version())
+    except ModelUnavailable as exc:
+        logger.error("Model unavailable: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="The requested model is not available. No other model is used in its place.",
+        ) from exc
 
-    if active_target == "candidate":
-        if not CANDIDATE_MODEL_PATH.is_file():
-            raise HTTPException(
-                status_code=503,
-                detail=f"Candidate model artifact '{CANDIDATE_MODEL_PATH.name}' is not available. Silent fallback to champion is prohibited."
-            )
-        model_path = CANDIDATE_MODEL_PATH
-        meta_path = CANDIDATE_META_PATH
-    else:
-        if not CHAMPION_MODEL_PATH.is_file():
-            raise HTTPException(
-                status_code=503,
-                detail=f"Champion model artifact '{CHAMPION_MODEL_PATH.name}' is not available."
-            )
-        model_path = CHAMPION_MODEL_PATH
-        meta_path = CHAMPION_META_PATH
-
-    if active_target not in _cached_models:
-        resolved_path = ensure_model_binary(model_path)
-        loaded_model = joblib.load(resolved_path)
-        _cached_models[active_target] = loaded_model
-        try:
-            vec = loaded_model.named_steps.get("features")
-            if vec and hasattr(vec, "get_feature_names_out"):
-                _cached_features[active_target] = vec.get_feature_names_out()
-        except Exception:
-            _cached_features[active_target] = None
-
-        if meta_path.is_file():
-            try:
-                _cached_metas[active_target] = json.loads(meta_path.read_text(encoding="utf-8"))
-            except Exception:
-                _cached_metas[active_target] = {}
-        else:
-            _cached_metas[active_target] = {}
-
-    return _cached_models[active_target], _cached_metas[active_target]
-
-# Pre-warm candidate model into memory during cold boot if artifact is present
-try:
-    get_revio_model(os.getenv("REVIO_ACTIVE_MODEL", "candidate"))
-except Exception as e:
-    pass
 
 # ---------------------------------------------------------------------------
-# 4. Pydantic Request & Response Schemas
+# 4. Schemas
 # ---------------------------------------------------------------------------
-class RevioPredictRequest(BaseModel):
-    text: str = Field(..., max_length=100000, description="Customer review text")
-    model_version: Optional[str] = Field(None, description="Optional target version: 'champion' or 'candidate'")
+class ApiModel(BaseModel):
+    # Allow field names that start with "model_".
+    model_config = ConfigDict(protected_namespaces=())
+
+
+class RevioPredictRequest(ApiModel):
+    text: str = Field(..., max_length=MAX_REVIEW_CHARS, description="Customer review text")
+    model_version: Optional[str] = Field(None, max_length=20, description="'champion' or 'candidate'")
     domain: Optional[str] = Field(None, max_length=100, description="Optional domain label")
 
-class ContributionCue(BaseModel):
-    term: str = Field(..., description="N-gram term influencing linear log-odds")
-    weight: float = Field(..., description="Linear log-odds contribution weight (X_j * beta_j)")
-    polarity: str = Field(..., description="'Positive' if weight > 0 else 'Negative'")
 
-class RevioPredictResponse(BaseModel):
+class ContributionCue(ApiModel):
+    term: str = Field(..., description="N-gram that influenced the score")
+    weight: float = Field(..., description="Log-odds contribution: TF-IDF value times coefficient")
+    polarity: str = Field(..., description="'Positive' if weight > 0, else 'Negative'")
+    ngram_type: str = Field(..., description="'word', or 'char' for a fragment of letters")
+
+
+class RevioPredictResponse(ApiModel):
     text: str
-    sentiment: str
+    sentiment: str = Field(..., description="Binary label at the decision threshold")
+    display_sentiment: str = Field(..., description="'Mixed' inside the 0.40-0.60 corridor, else the label")
     positive_probability: float
     decision_threshold: float
     triage_status: str
     needs_human_review: bool
     word_contributions: List[ContributionCue]
     model_version: str
-    latency_ms: Optional[float] = None
-    domain: Optional[str] = None
-    domain_validated: Optional[bool] = None
+    latency_ms: float
+    domain: str
+    domain_validated: bool
 
-class BatchRevioRequest(BaseModel):
-    reviews: List[str] = Field(..., description="List of reviews (max 100 per request)")
-    model_version: Optional[str] = None
 
-class ModelAuditInfo(BaseModel):
+class BatchRevioRequest(ApiModel):
+    reviews: List[str] = Field(..., description=f"Up to {MAX_BATCH_REVIEWS} reviews")
+    domains: Optional[List[Optional[str]]] = Field(None, description="Optional domain label for each review")
+    model_version: Optional[str] = Field(None, max_length=20)
+
+
+class BatchRevioResponse(ApiModel):
+    count: int
+    reviews: List[RevioPredictResponse]
+
+
+class ModelAuditInfo(ApiModel):
     active_default: str
     champion_available: bool
     candidate_available: bool
-    candidate_threshold: float
-    champion_threshold: float
-    champion_path: str
-    candidate_path: str
+    candidate_threshold: Optional[float]
+    champion_threshold: Optional[float]
+
 
 # ---------------------------------------------------------------------------
-# 5. FastAPI Application Initialization & Routing
+# 5. Scoring and triage
+# ---------------------------------------------------------------------------
+def triage(probability: float, domain: str, domain_validated: bool) -> Tuple[str, bool]:
+    """Returns (status, needs human review). The first matching rule wins."""
+    if CORRIDOR_LOW <= probability <= CORRIDOR_HIGH:
+        return "ESCALATE (Ambiguity / Low Confidence)", True
+    if probability < CORRIDOR_LOW:
+        return "ESCALATE (Negative / High Risk)", True
+    if domain_validated:
+        return "LOW PRIORITY / NO HUMAN REVIEW REQUIRED", False
+    return f"ESCALATE ({domain} - Requires Human Verification)", True
+
+
+def _overlaps(term: str, kind: str, other: str, other_kind: str) -> bool:
+    if kind == "word" and other_kind == "word":
+        return f" {term} " in f" {other} " or f" {other} " in f" {term} "
+    return term in other or other in term
+
+
+def top_cues(model: LoadedModel, row: Any) -> List[ContributionCue]:
+    """The largest contributions to the log-odds, skipping n-grams that overlap a larger one."""
+    weights = row.data * model.classifier.coef_[0][row.indices]
+    cues: List[ContributionCue] = []
+    chosen: List[Tuple[str, str]] = []
+    for position in np.argsort(-np.abs(weights), kind="stable"):
+        kind, _, raw = str(model.feature_names[row.indices[position]]).partition("__")
+        term = raw.strip()
+        weight = float(weights[position])
+        if len(term) < 3 or weight == 0 or any(_overlaps(term, kind, t, k) for t, k in chosen):
+            continue
+        # Fragments that span words or punctuation ("ery d", "ing.") tell a reader nothing.
+        if kind == "char" and not term.isalpha():
+            continue
+        chosen.append((term, kind))
+        cues.append(ContributionCue(
+            term=term,
+            weight=round(weight, 4),
+            polarity="Positive" if weight > 0 else "Negative",
+            ngram_type=kind,
+        ))
+        if len(cues) == MAX_CUES:
+            break
+    return cues
+
+
+def score_reviews(
+    texts: List[str], domains: List[Optional[str]], version: Optional[str]
+) -> List[RevioPredictResponse]:
+    """Scores reviews together. The result has one entry per input, in the same order."""
+    started = time.perf_counter()
+    model = get_revio_model(version)
+    cleaned = [text.strip() for text in texts]
+    scored = [i for i, text in enumerate(cleaned) if text]
+
+    matrix, probabilities = None, []
+    if scored:
+        matrix = model.features.transform([cleaned[i] for i in scored]).tocsr()
+        probabilities = model.classifier.predict_proba(matrix)[:, 1]
+    row_of = {index: row for row, index in enumerate(scored)}
+
+    results: List[RevioPredictResponse] = []
+    for i, text in enumerate(texts):
+        if i not in row_of:
+            results.append(RevioPredictResponse(
+                text=text, sentiment="Mixed", display_sentiment="Mixed", positive_probability=0.5,
+                decision_threshold=model.threshold, triage_status="ESCALATE (Empty / Low Confidence)",
+                needs_human_review=True, word_contributions=[], model_version=model.name,
+                latency_ms=0.0, domain="Unknown", domain_validated=False,
+            ))
+            continue
+        # Round before applying the rules, so the reported number always explains the decision.
+        probability = round(float(probabilities[row_of[i]]), 4)
+        domain, validated = detect_domain_safeguard(cleaned[i], domains[i])
+        status, needs_human = triage(probability, domain, validated)
+        label = "Positive" if probability >= model.threshold else "Negative"
+        results.append(RevioPredictResponse(
+            text=text,
+            sentiment=label,
+            display_sentiment="Mixed" if CORRIDOR_LOW <= probability <= CORRIDOR_HIGH else label,
+            positive_probability=probability,
+            decision_threshold=model.threshold,
+            triage_status=status,
+            needs_human_review=needs_human,
+            word_contributions=top_cues(model, matrix[row_of[i]]),
+            model_version=model.name,
+            latency_ms=0.0,
+            domain=domain,
+            domain_validated=validated,
+        ))
+
+    # Average server-side time per review for this request.
+    per_review = round((time.perf_counter() - started) * 1000 / max(len(texts), 1), 3)
+    for result in results:
+        result.latency_ms = per_review
+    return results
+
+
+# ---------------------------------------------------------------------------
+# 6. Application and routes
 # ---------------------------------------------------------------------------
 app = FastAPI(
     title="Revio Customer Review Intelligence API",
-    description="Stateless serverless machine learning inference service for customer feedback sentiment and triage.",
-    version="1.0.0"
+    description="Stateless sentiment scoring and triage for customer reviews.",
+    version=SERVICE_VERSION,
 )
 
-# CORS middleware enabling same-origin and development cross-origin requests
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["*"],
+    allow_origins=allowed_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
+
+
+@app.exception_handler(RequestValidationError)
+def invalid_request(_request, error: RequestValidationError):
+    """Like FastAPI's default, but without echoing the input (it can be large or not encodable)."""
+    detail = [{"loc": item["loc"], "msg": item["msg"], "type": item["type"]} for item in error.errors()]
+    return JSONResponse({"detail": detail}, status_code=422)
+
 
 @app.get("/")
 @app.get("/health")
 @app.get("/api/v1/health")
 def health_check():
-    """System health check reporting active model status and verified offline benchmarks."""
-    cand_avail = CANDIDATE_MODEL_PATH.is_file()
-    champ_avail = CHAMPION_MODEL_PATH.is_file()
-    active_env = os.getenv("REVIO_ACTIVE_MODEL", "candidate").lower().strip()
-    
-    return {
-        "status": "healthy",
-        "service": "Revio Vercel Serverless Intelligence Engine",
-        "ml_service": True,
-        "models_loaded": {
-            "logistic_regression": cand_avail or champ_avail,
-            "lstm": "offline_benchmark",
-            "bert": "offline_benchmark"
-        },
-        "active_model": "yelp_word_char_lr_optimized" if active_env == "candidate" else "yelp_word_char_lr",
-        "version": "1.0.0"
+    """Reports healthy only if the active model really loads; otherwise returns 503."""
+    try:
+        name = load_model(active_model_version()).name
+    except ModelUnavailable as exc:
+        logger.error("Health check failed: %s", exc)
+        name = None
+    body = {
+        "status": "healthy" if name else "unavailable",
+        "service": "Revio Review Intelligence API",
+        "active_model": name,
+        "version": SERVICE_VERSION,
     }
+    return JSONResponse(body, status_code=200 if name else 503)
+
 
 @app.get("/api/v1/revio/models", response_model=ModelAuditInfo)
 def get_models_audit():
-    """Reports configuration and availability of champion and candidate models."""
-    champ_avail = CHAMPION_MODEL_PATH.is_file()
-    cand_avail = CANDIDATE_MODEL_PATH.is_file()
-    
-    champ_thresh = 0.48
-    if champ_avail:
+    """Reports which models can be served and the threshold each one uses."""
+    thresholds: Dict[str, Optional[float]] = {}
+    for version in MODEL_FILES:
         try:
-            _, champ_meta = get_revio_model("champion")
-            champ_thresh = champ_meta.get("decision_threshold", 0.48)
-        except Exception:
-            pass
-
-    cand_thresh = 0.55
-    if cand_avail:
-        try:
-            _, cand_meta = get_revio_model("candidate")
-            cand_thresh = cand_meta.get("decision_threshold", 0.55)
-        except Exception:
-            pass
-
+            thresholds[version] = load_model(version).threshold
+        except ModelUnavailable as exc:
+            logger.error("Model unavailable: %s", exc)
+            thresholds[version] = None
     return ModelAuditInfo(
-        active_default=os.getenv("REVIO_ACTIVE_MODEL", "candidate"),
-        champion_available=champ_avail,
-        candidate_available=cand_avail,
-        champion_threshold=champ_thresh,
-        candidate_threshold=cand_thresh,
-        champion_path=str(CHAMPION_MODEL_PATH.name) if champ_avail else "Not deployed",
-        candidate_path=str(CANDIDATE_MODEL_PATH.name) if cand_avail else "Not deployed",
+        active_default=os.getenv("REVIO_ACTIVE_MODEL", DEFAULT_MODEL).lower().strip(),
+        champion_available=thresholds["champion"] is not None,
+        candidate_available=thresholds["candidate"] is not None,
+        champion_threshold=thresholds["champion"],
+        candidate_threshold=thresholds["candidate"],
     )
+
 
 @app.post("/api/v1/revio/predict", response_model=RevioPredictResponse)
 def predict_business_review(
     request: RevioPredictRequest,
-    version: Optional[str] = Query(None, description="Override model version ('champion' or 'candidate')")
+    version: Optional[str] = Query(None, max_length=20, description="Overrides model_version"),
 ):
-    """
-    Classifies a customer review using the Logistic Regression pipeline.
-    Calculates positive-class probability, extracts top-8 log-odds attribution cues,
-    and applies unambiguous triage precedence.
-    """
-    start_time = time.perf_counter()
-    target_version = version if isinstance(version, str) else request.model_version
-    active_target = (target_version or os.getenv("REVIO_ACTIVE_MODEL", "candidate")).lower().strip()
-    model, meta = get_revio_model(active_target)
-    threshold = float(meta.get("decision_threshold", 0.55 if active_target == "candidate" else 0.48))
+    """Scores one review and applies the triage rules."""
+    return score_reviews([request.text], [request.domain], version or request.model_version)[0]
 
-    clean_text = request.text.strip() if request.text else ""
-    if not clean_text:
-        elapsed_ms = round((time.perf_counter() - start_time) * 1000, 3)
-        return RevioPredictResponse(
-            text=request.text,
-            sentiment="Mixed",
-            positive_probability=0.50,
-            decision_threshold=threshold,
-            triage_status="ESCALATE (Empty / Low Confidence)",
-            needs_human_review=True,
-            word_contributions=[],
-            model_version=meta.get("model_name", "yelp_word_char_lr_optimized"),
-            latency_ms=elapsed_ms,
-            domain="Unknown",
-            domain_validated=False
-        )
 
-    # 1. Domain Safeguard Evaluation
-    detected_domain, is_domain_validated = detect_domain_safeguard(clean_text, request.domain)
-
-    # 2. Probability Computation via Logistic Sigmoid Link
-    probs = model.predict_proba([clean_text])[0]
-    prob_pos = float(probs[1])
-
-    # 3. Independent Decision Threshold Classification
-    label = "Positive" if prob_pos >= threshold else "Negative"
-
-    # 4. Explicit Triage Precedence Rules
-    if 0.40 <= prob_pos <= 0.60:
-        triage_status = "ESCALATE (Ambiguity / Low Confidence)"
-        needs_human = True
-    elif prob_pos < 0.40:
-        triage_status = "ESCALATE (Negative / High Risk)"
-        needs_human = True
-    else:  # prob_pos > 0.60
-        if is_domain_validated:
-            triage_status = "LOW PRIORITY / NO HUMAN REVIEW REQUIRED"
-            needs_human = False
-        else:
-            triage_status = f"ESCALATE (Unvalidated Domain: {detected_domain} - Requires Human Verification)"
-            needs_human = True
-
-    # 5. Fast Linear Log-Odds Feature Attribution Extraction
-    contributions: List[ContributionCue] = []
-    try:
-        vec = model.named_steps.get("features")
-        clf = model.named_steps.get("classifier")
-        if vec and clf:
-            X = vec.transform([clean_text])
-            feature_names = _cached_features.get(active_target)
-            if feature_names is None:
-                feature_names = vec.get_feature_names_out()
-                _cached_features[active_target] = feature_names
-
-            coefs = clf.coef_[0]
-            nonzeros = X.nonzero()[1]
-            raw_cues = []
-            for idx in nonzeros:
-                fname = feature_names[idx]
-                clean_name = fname.split("__")[-1] if "__" in fname else fname
-                val = float(X[0, idx] * coefs[idx])
-                raw_cues.append((clean_name, val))
-
-            raw_cues.sort(key=lambda x: abs(x[1]), reverse=True)
-            seen = set()
-            for w, val in raw_cues:
-                if w.lower() not in seen and len(w) > 2:
-                    seen.add(w.lower())
-                    contributions.append(ContributionCue(
-                        term=w,
-                        weight=round(val, 4),
-                        polarity="Positive" if val > 0 else "Negative"
-                    ))
-                if len(contributions) >= 8:
-                    break
-    except Exception:
-        pass
-
-    elapsed_ms = round((time.perf_counter() - start_time) * 1000, 3)
-
-    return RevioPredictResponse(
-        text=request.text,
-        sentiment=label,
-        positive_probability=round(prob_pos, 4),
-        decision_threshold=threshold,
-        triage_status=triage_status,
-        needs_human_review=needs_human,
-        word_contributions=contributions,
-        model_version=meta.get("model_name", "yelp_word_char_lr_optimized"),
-        latency_ms=elapsed_ms,
-        domain=detected_domain,
-        domain_validated=is_domain_validated
-    )
-
-@app.post("/api/v1/revio/batch")
+@app.post("/api/v1/revio/batch", response_model=BatchRevioResponse)
 def predict_batch_reviews(request: BatchRevioRequest):
-    """Batched review classification supporting size-aware chunked processing."""
-    if len(request.reviews) > 100:
-        raise HTTPException(status_code=400, detail="Batch exceeds maximum limit of 100 reviews per request.")
+    """Scores up to 100 reviews. Entry i of the response always belongs to entry i of the request."""
+    if len(request.reviews) > MAX_BATCH_REVIEWS:
+        raise HTTPException(400, f"Batch exceeds maximum limit of {MAX_BATCH_REVIEWS} reviews per request.")
+    if any(len(text) > MAX_REVIEW_CHARS for text in request.reviews):
+        raise HTTPException(413, f"A review exceeds the limit of {MAX_REVIEW_CHARS} characters.")
+    if sum(len(text) for text in request.reviews) > MAX_BATCH_CHARS:
+        raise HTTPException(413, f"Batch exceeds the limit of {MAX_BATCH_CHARS} characters in total.")
+    domains = request.domains if request.domains is not None else [None] * len(request.reviews)
+    if len(domains) != len(request.reviews):
+        raise HTTPException(422, "'domains' must have one entry per review.")
+    if any(domain and len(domain) > 100 for domain in domains):
+        raise HTTPException(422, "A domain label exceeds the limit of 100 characters.")
+    results = score_reviews(request.reviews, domains, request.model_version)
+    return BatchRevioResponse(count=len(results), reviews=results)
 
-    results = []
-    for text in request.reviews:
-        if text and text.strip():
-            results.append(predict_business_review(
-                RevioPredictRequest(text=text.strip(), model_version=request.model_version)
-            ))
-    return {"count": len(results), "reviews": results}
 
+# Load the active model during cold start. A failure is logged here and reported by /health.
+try:
+    load_model(active_model_version())
+except ModelUnavailable as startup_error:
+    logger.error("Active model failed to load at startup: %s", startup_error)

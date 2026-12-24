@@ -1,0 +1,16 @@
+{
+  "name": "revio-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node frontend/build.mjs",
+    "watch": "node frontend/build.mjs --watch",
+    "test": "node --test tests/frontend/*.test.js"
+  },
+  "devDependencies": {
+    "@fontsource-variable/onest": "5.3.2",
+    "@fontsource/bagel-fat-one": "5.3.1",
+    "esbuild": "0.28.2",
+    "three": "0.188.0"
+  }
+}

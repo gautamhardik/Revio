@@ -10,5 +10,8 @@
   "class_labels": {
     "0": "Negative",
     "1": "Positive"
-  }
+  },
+  "sha256": "653431d12b0a965b3cf6e80ce93006adbf66d92667c61969083618b960bb8984",
+  "sklearn_version": "1.7.2",
+  "n_features": 65000
 }
