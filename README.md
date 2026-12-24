@@ -20,7 +20,11 @@
 
 Revio's model gives every word a weight and adds the weights up. So the app shows exactly that: the words of a review drop onto a balance as blocks, and each block carries the number the model really used.
 
-<img src="docs/images/weigh.webp" width="100%" alt="Words from a pizza review fall onto a balance. It settles at 45 percent positive, so a person should read it.">
+
+
+https://github.com/user-attachments/assets/21b56a36-b6a0-4f47-8e56-76570d13fb77
+
+
 
 > *“The pizza arrived steaming hot and crispy, but the delivery driver took fifty minutes…”*
 > **45% positive.** The model is not sure, so it does not guess. It asks a person.
